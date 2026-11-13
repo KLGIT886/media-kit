@@ -30,14 +30,14 @@
       "library": "libmpv.so"
     },
     "windows_arm64": {
-      "url": "https://github.com/Predidit/libmpv-win32-video-cmake/releases/download/202611120335/mpv-dev-aarch64-20261112-git-bcde6b9.zip",
-      "sha256": "9e0733b8c31add5b489364d209729c50ee569827573ef2c1bb1c6f6caa783810",
+      "url": "https://github.com/KLGIT886/libmpv-win32-video-cmake/releases/download/202611130821/mpv-dev-aarch64-20261113-git-bcde6b9.zip",
+      "sha256": "7f60b4849e1406442f30b4f00fb2d7e79f35cd92cea6ccb5cdc308ff687c3985",
       "format": "zip",
       "library": "libmpv-2.dll"
     },
     "windows_x64": {
-      "url": "https://github.com/KLGIT886/libmpv-win32-video-cmake/releases/download/202611021315/mpv-dev-x86_64-v3-20261102-git-0b7ed67.7z",
-      "sha256": "1fe7e659739ce282d53bb30cc446a1e398e343f126ae0cbe503b9d4ad30bd7f6",
+      "url": "https://github.com/KLGIT886/libmpv-win32-video-cmake/releases/download/202611130821/mpv-dev-x86_64-v3-20261113-git-bcde6b9.7z",
+      "sha256": "1b36d746107e386c3d84c5e6984767e5d8506edc70a91e3588cc48bc5ffe0a0b",
       "format": "7z",
       "library": "libmpv-2.dll"
     },
