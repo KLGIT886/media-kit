@@ -30,14 +30,14 @@
       "library": "libmpv.so"
     },
     "windows_arm64": {
-      "url": "https://github.com/KLGIT886/libmpv-win32-video-cmake/releases/download/202611130821/mpv-dev-aarch64-20261113-git-bcde6b9.zip",
-      "sha256": "7f60b4849e1406442f30b4f00fb2d7e79f35cd92cea6ccb5cdc308ff687c3985",
+      "url": "https://github.com/KLGIT886/libmpv-win32-video-cmake/releases/download/202611141108/mpv-dev-aarch64-20261114-git-bcde6b9.zip",
+      "sha256": "eff2b1f3f29eaa57d0dc1de63ac46274d99293e8b0b06098783e62be99e7c2b5",
       "format": "zip",
       "library": "libmpv-2.dll"
     },
     "windows_x64": {
-      "url": "https://github.com/KLGIT886/libmpv-win32-video-cmake/releases/download/202611130821/mpv-dev-x86_64-v3-20261113-git-bcde6b9.7z",
-      "sha256": "1b36d746107e386c3d84c5e6984767e5d8506edc70a91e3588cc48bc5ffe0a0b",
+      "url": "https://github.com/KLGIT886/libmpv-win32-video-cmake/releases/download/202611141108/mpv-dev-x86_64-v3-20261114-git-bcde6b9.7z",
+      "sha256": "4571ce9ee5ea64db84bb8a72f42e6a05f40a8637288123d73ab4e72bae752e8c",
       "format": "7z",
       "library": "libmpv-2.dll"
     },
