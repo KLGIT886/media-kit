@@ -124,30 +124,16 @@ HANDLE MailboxSwapChain::ConsumerAcquire() {
   // Advancement is handled exclusively by ProducerCommit (called one full
   // render-cycle after each Signal, where fence completion is far more
   // likely).
-  const int slot = latest_completed_slot_.load(std::memory_order_acquire);
-  if (slot < 0) {
-    // 当前尺寸下还没有发布过帧（刚 Resize）：返回上一代的最后一帧。
-    // 否则这里会拿到尚未写入的新槽位，Flutter 表现为闪黑一帧。
-    // 首次创建时没有上一代，退回一个有效但为空的槽位（与旧行为一致）。
-    return fallback_handle_ ? fallback_handle_ : slots_[2].shared_handle;
-  }
-  return slots_[slot].shared_handle;
+  return slots_[latest_completed_slot_.load(std::memory_order_acquire)]
+      .shared_handle;
 }
 
 HRESULT MailboxSwapChain::Resize(int32_t width, int32_t height) {
-  // 先把消费者当前可见的槽位留一份（ComPtr 拷贝保持纹理存活），
-  // 供新尺寸下第一帧发布之前回退使用。
-  const int visible = latest_completed_slot_.load(std::memory_order_acquire);
-  if (visible >= 0 && slots_[visible].shared_handle) {
-    fallback_slot_ = slots_[visible];
-    fallback_handle_ = slots_[visible].shared_handle;
-  }
   ReleaseSlots();
   width_ = (width > 0) ? width : 1;
   height_ = (height > 0) ? height : 1;
   mailbox_state_.store(57u, std::memory_order_relaxed);
-  // -1 = 新尺寸下暂无已发布帧，ConsumerAcquire 走 fallback。
-  latest_completed_slot_.store(-1, std::memory_order_release);
+  latest_completed_slot_.store(2, std::memory_order_relaxed);
   write_slot_ = 0;
   return AllocateSlots();
 }

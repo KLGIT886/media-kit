@@ -242,10 +242,6 @@ void VideoOutput::SetSize(std::optional<int64_t> width,
     } else {
       height_ = std::nullopt;
     }
-    // 立即按新尺寸重建纹理，而不是等下一帧解码时由 CheckAndResize 触发：
-    // 起播阶段还没有任何帧，纹理重建会被推迟到首帧到达的同一时刻，表现为
-    // 首帧闪一下再重绘。这里提前重建，等首帧到达时尺寸已匹配、不再重建。
-    CheckAndResize();
   });
 }
 
@@ -278,114 +274,10 @@ void VideoOutput::CheckAndResize() {
 
 void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
   std::cout << required_width << " " << required_height << std::endl;
-  // 关键顺序：这里**不能**先注销旧纹理。
-  // 旧实现是「注销旧纹理 → 建新纹理 → 通知 Flutter」，在旧纹理已注销、新纹理
-  // 尚未被 Flutter 采用的窗口里，引擎会采到一个不存在的纹理 → 黑帧。
-  // 改为「建新纹理 → 渲染一帧 → 通知 Flutter → 最后注销旧的」。
-  const int64_t previous_texture_id = texture_id_;
-  // H/W
-  if (d3d11_renderer_ != nullptr) {
-    // Resize the D3D11 texture.
-    d3d11_renderer_->SetSize(static_cast<int32_t>(required_width),
-                            static_cast<int32_t>(required_height));
-    
-    auto texture = std::make_unique<FlutterDesktopGpuSurfaceDescriptor>();
-    texture->struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor);
-    // Seed with the latest-completed-slot handle so Flutter has a valid
-    // surface even before the first mpv frame is committed.
-    texture->handle = d3d11_renderer_->ReadHandleSnapshot();
-    texture->width = texture->visible_width = d3d11_renderer_->width();
-    texture->height = texture->visible_height = d3d11_renderer_->height();
-    texture->release_context = nullptr;
-    texture->release_callback = [](void*) {};
-    texture->format = kFlutterDesktopPixelFormatBGRA8888;
-
-    auto texture_variant =
-        std::make_unique<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
-            kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle, [&](auto, auto) {
-              std::lock_guard<std::mutex> lock(textures_mutex_);
-              if (!texture_id_) {
-                return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
-              }
-              // 用 find 而不是 at：RegisterTexture 与 emplace 之间存在极短窗口，
-              // 引擎此时可能已经回调过来；at() 抛出的 std::out_of_range 会穿透
-              // C 回调导致进程终止。返回 nullptr 让引擎这一帧跳过绘制即可。
-              auto it = textures_.find(texture_id_);
-              if (it == textures_.end()) {
-                return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
-              }
-              auto* desc = it->second.get();
-              // ConsumerAcquire() is lock-free.  texture_id_ != 0 implies
-              // d3d11_renderer_ is valid: UnregisterTexture guarantees that
-              // Flutter stops invoking this callback before the destructor
-              // resets d3d11_renderer_.
-              desc->handle = d3d11_renderer_->ConsumerAcquire();
-              return desc;
-            }));
-    // Register new texture.
-    const int64_t new_texture_id =
-        registrar_->texture_registrar()->RegisterTexture(texture_variant.get());
-    std::cout << "media_kit: VideoOutput: Create Texture: " << new_texture_id
-              << std::endl;
-    {
-      std::lock_guard<std::mutex> lock(textures_mutex_);
-      textures_.emplace(std::make_pair(new_texture_id, std::move(texture)));
-      texture_variants_.emplace(
-          std::make_pair(new_texture_id, std::move(texture_variant)));
-    }
-    // 先把当前帧渲染进新纹理，再通知 Flutter 换纹理。
-    // 否则新纹理是空的，要等下一个解码帧才有画面（25fps 约 40ms），
-    // 全屏/窗口切换、setSize 改变纹理尺寸时会黑闪一下。
-    // 注意不能持 textures_mutex_ 调用 Render()：MarkTextureFrameAvailable
-    // 可能同步回调上面的 GpuSurfaceTexture 取纹理，那里会再次申请同一把锁。
-    texture_id_ = new_texture_id;
-    Render();
-    // Notify public texture update callback.
-    texture_update_callback_(new_texture_id, required_width, required_height);
-  }
-  // S/W
-  if (pixel_buffer_ != nullptr) {
-    auto pixel_buffer_texture = std::make_unique<FlutterDesktopPixelBuffer>();
-    pixel_buffer_texture->buffer = pixel_buffer_.get();
-    pixel_buffer_texture->width = required_width;
-    pixel_buffer_texture->height = required_height;
-    pixel_buffer_texture->release_context = nullptr;
-    pixel_buffer_texture->release_callback = [](void*) {};
-    auto texture_variant = std::make_unique<flutter::TextureVariant>(
-        flutter::PixelBufferTexture([&](auto, auto) {
-          std::lock_guard<std::mutex> lock(textures_mutex_);
-          if (!texture_id_) {
-            return (FlutterDesktopPixelBuffer*)nullptr;
-          }
-          auto it = pixel_buffer_textures_.find(texture_id_);
-          if (it == pixel_buffer_textures_.end()) {
-            return (FlutterDesktopPixelBuffer*)nullptr;
-          }
-          return it->second.get();
-        }));
-    // Register new texture.
-    const int64_t new_texture_id =
-        registrar_->texture_registrar()->RegisterTexture(texture_variant.get());
-    std::cout << "media_kit: VideoOutput: Create Texture: " << new_texture_id
-              << std::endl;
-    {
-      std::lock_guard<std::mutex> lock(textures_mutex_);
-      pixel_buffer_textures_.emplace(
-          std::make_pair(new_texture_id, std::move(pixel_buffer_texture)));
-      texture_variants_.emplace(
-          std::make_pair(new_texture_id, std::move(texture_variant)));
-    }
-    // 与 H/W 路径同理：先渲染再通知，避免尺寸变化期间出现空纹理（黑闪）。
-    texture_id_ = new_texture_id;
-    Render();
-    // Notify public texture update callback.
-    texture_update_callback_(new_texture_id, required_width, required_height);
-  }
-
-  // 旧纹理最后注销：此时 Flutter 已收到新 id，最多再用旧 id 采一帧。
-  if (previous_texture_id && previous_texture_id != texture_id_) {
+  // Unregister previously registered texture & delete underlying objects.
+  if (texture_id_) {
     registrar_->texture_registrar()->UnregisterTexture(
-        previous_texture_id, [&, id = previous_texture_id]() {
+        texture_id_, [&, id = texture_id_]() {
           if (id) {
             std::cout << "media_kit: VideoOutput: Free Texture: " << id
                       << std::endl;
@@ -407,6 +299,81 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
             }
           }
         });
+    texture_id_ = 0;
+  }
+  // H/W
+  if (d3d11_renderer_ != nullptr) {
+    // Resize the D3D11 texture.
+    d3d11_renderer_->SetSize(static_cast<int32_t>(required_width),
+                            static_cast<int32_t>(required_height));
+    
+    auto texture = std::make_unique<FlutterDesktopGpuSurfaceDescriptor>();
+    texture->struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor);
+    // Seed with the latest-completed-slot handle so Flutter has a valid
+    // surface even before the first mpv frame is committed.
+    texture->handle = d3d11_renderer_->ReadHandleSnapshot();
+    texture->width = texture->visible_width = d3d11_renderer_->width();
+    texture->height = texture->visible_height = d3d11_renderer_->height();
+    texture->release_context = nullptr;
+    texture->release_callback = [](void*) {};
+    texture->format = kFlutterDesktopPixelFormatBGRA8888;
+
+    auto texture_variant =
+        std::make_unique<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
+            kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle, [&](auto, auto) {
+              std::lock_guard<std::mutex> lock(textures_mutex_);
+              if (texture_id_) {
+                auto* desc = textures_.at(texture_id_).get();
+                // ConsumerAcquire() is lock-free.  texture_id_ != 0 implies
+                // d3d11_renderer_ is valid: UnregisterTexture guarantees that
+                // Flutter stops invoking this callback before the destructor
+                // resets d3d11_renderer_.
+                desc->handle = d3d11_renderer_->ConsumerAcquire();
+                return desc;
+              }
+              return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
+            }));
+    // Register new texture.
+    texture_id_ =
+        registrar_->texture_registrar()->RegisterTexture(texture_variant.get());
+    std::cout << "media_kit: VideoOutput: Create Texture: " << texture_id_
+              << std::endl;
+    std::lock_guard<std::mutex> lock(textures_mutex_);
+    textures_.emplace(std::make_pair(texture_id_, std::move(texture)));
+    texture_variants_.emplace(
+        std::make_pair(texture_id_, std::move(texture_variant)));
+    // Notify public texture update callback.
+    texture_update_callback_(texture_id_, required_width, required_height);
+  }
+  // S/W
+  if (pixel_buffer_ != nullptr) {
+    auto pixel_buffer_texture = std::make_unique<FlutterDesktopPixelBuffer>();
+    pixel_buffer_texture->buffer = pixel_buffer_.get();
+    pixel_buffer_texture->width = required_width;
+    pixel_buffer_texture->height = required_height;
+    pixel_buffer_texture->release_context = nullptr;
+    pixel_buffer_texture->release_callback = [](void*) {};
+    auto texture_variant = std::make_unique<flutter::TextureVariant>(
+        flutter::PixelBufferTexture([&](auto, auto) {
+          std::lock_guard<std::mutex> lock(textures_mutex_);
+          if (texture_id_) {
+            return pixel_buffer_textures_.at(texture_id_).get();
+          } else {
+            return (FlutterDesktopPixelBuffer*)nullptr;
+          }
+        }));
+    // Register new texture.
+    texture_id_ =
+        registrar_->texture_registrar()->RegisterTexture(texture_variant.get());
+    std::cout << "media_kit: VideoOutput: Create Texture: " << texture_id_
+              << std::endl;
+    std::lock_guard<std::mutex> lock(textures_mutex_);
+    pixel_buffer_textures_.emplace(
+        std::make_pair(texture_id_, std::move(pixel_buffer_texture)));
+    texture_variants_.emplace(
+        std::make_pair(texture_id_, std::move(texture_variant)));
+    // Notify public texture update callback.
+    texture_update_callback_(texture_id_, required_width, required_height);
   }
 }
 

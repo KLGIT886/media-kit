@@ -77,12 +77,8 @@ class MailboxSwapChain final {
   // Returns the latest GPU-confirmed HANDLE without advancing mailbox state.
   // Safe to call before the consumer thread starts.
   HANDLE ReadHandleSnapshot() const {
-    const int slot = latest_completed_slot_.load(std::memory_order_acquire);
-    if (slot < 0) {
-      // 新尺寸下还没有发布过帧：优先用上一代可见帧（纹理仍然有效）。
-      return fallback_handle_ ? fallback_handle_ : slots_[2].shared_handle;
-    }
-    return slots_[slot].shared_handle;
+    return slots_[latest_completed_slot_.load(std::memory_order_acquire)]
+        .shared_handle;
   }
 
   int32_t width() const { return width_; }
@@ -121,14 +117,7 @@ class MailboxSwapChain final {
   // poll).  Updated by ProducerCommit after a successful non-blocking
   // pending→completed promotion.  Initialised to 2, which matches the
   // 'completed' field in mailbox_state_'s initial value 57u.
-  // Resize() 之后置为 -1：新尺寸下尚未发布任何帧，ConsumerAcquire 会回退到
-  // fallback_handle_（上一代的最后一帧），避免 Flutter 拿到未写入的空纹理。
   std::atomic<int> latest_completed_slot_{2};
-
-  // 尺寸变化时，旧槽位会被重建；把当时"消费者可见"的槽位留一份，
-  // 让过渡窗口内 ConsumerAcquire 仍能返回一帧有效画面（配合上面的 -1 状态）。
-  TextureSlot fallback_slot_;
-  HANDLE fallback_handle_ = nullptr;
 
   int write_slot_ = 0;  // producer-private
 };
