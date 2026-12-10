@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 // Lock-free 4-slot mailbox of render targets with a last-completed-frame
 // cache.  The producer hands ProducerTexture() to libmpv as the D3D11 render
@@ -80,6 +81,13 @@ class MailboxSwapChain final {
   // Must only be called from the producer thread with no active consumer.
   HRESULT Resize(int32_t width, int32_t height);
 
+  // Clears the fixed present texture to black.
+  // Used when the player is idle (no file loaded): mpv keeps re-drawing the
+  // last frame of the previous stream, so without this the texture would keep
+  // showing it after a channel switch.
+  // Safe to call from any thread.
+  void ClearPresent();
+
   // Returns the present HANDLE without advancing mailbox state.
   // Safe to call before the consumer thread starts.
   HANDLE ReadHandleSnapshot() const { return present_slot_.shared_handle; }
@@ -106,6 +114,8 @@ class MailboxSwapChain final {
   HRESULT CreateSharedTexture(TextureSlot& slot);
   // Copies a fence-confirmed slot into the fixed present texture.
   void CopyToPresent(int slot);
+  // ClearPresent() body; caller must already hold mutex_.
+  void ClearPresentLocked();
 
   ID3D11Device* device_ = nullptr;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4_;
@@ -119,9 +129,16 @@ class MailboxSwapChain final {
   // the size is unchanged, so the engine keeps a single EGL shared surface.
   TextureSlot present_slot_;
 
+  // Render target view of present_slot_, used to clear it to black.
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> present_rtv_;
+
   // Previous present texture, kept alive across Resize() because Flutter may
   // still reference its HANDLE for the last rendered frame.
   TextureSlot retired_present_;
+
+  // Serialises command submission on context4_ between the producer thread
+  // (ProducerCommit / Resize) and the idle watcher thread (ClearPresent).
+  std::mutex mutex_;
 
   // Lock-free mailbox state — see bit-field comment at top of class.
   // Initial value 57u = 0b0_11_10_01.

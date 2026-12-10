@@ -67,6 +67,12 @@ HANDLE D3D11Renderer::ReadHandleSnapshot() const {
   return nullptr;
 }
 
+void D3D11Renderer::ClearPresent() {
+  if (mailbox_swap_chain_) {
+    mailbox_swap_chain_->ClearPresent();
+  }
+}
+
 bool D3D11Renderer::CreateD3D11Device(IDXGIAdapter* flutter_adapter) {
   if (d3d_11_device_) return true;
 

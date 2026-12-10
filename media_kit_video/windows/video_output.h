@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <optional>
+#include <thread>
 
 #include "media_kit_mpv.h"
 #include "mpv/render_d3d11.h"
@@ -81,6 +82,19 @@ class VideoOutput {
 
   void Render();
 
+  // 空闲看护：切台 / 流结束 / stop 后 mpv 会把上一路流的最后一帧继续画在
+  // 纹理里，本线程轮询 mpv 的视频参数，一旦没有视频（width<=0）就把呈现纹理
+  // 清黑，保证 Flutter 侧无论何时撤掉遮罩都不会再露出旧频道画面。
+  void StartIdleWatcher();
+
+  void StopIdleWatcher();
+
+  void IdleWatcherLoop();
+
+  // 当前是否有可用的视频参数（width > 0）。切台时 mpv 卸载旧文件会让它变
+  // 为不可用，直到新流解析出视频参数为止。
+  bool HasVideoParams();
+
   void CheckAndResize();
 
   void Resize(int64_t required_width, int64_t required_height);
@@ -100,6 +114,11 @@ class VideoOutput {
   ThreadPool* thread_pool_ref_ = nullptr;
   // Stop queued callbacks before draining and freeing their borrowed resources.
   std::atomic<bool> destroyed_{false};
+
+  // Idle watcher thread state — see StartIdleWatcher().
+  std::atomic<bool> idle_watcher_stop_{false};
+  std::atomic<bool> present_blanked_{false};
+  std::thread idle_watcher_thread_;
 
   std::mutex textures_mutex_ = std::mutex();
 

@@ -49,6 +49,8 @@ HRESULT MailboxSwapChain::Create(ID3D11Device* device,
 }
 
 void MailboxSwapChain::ProducerCommit() {
+  std::lock_guard<std::mutex> lock(mutex_);
+
   auto& ws = slots_[write_slot_];
   context4_->Signal(ws.fence.Get(), ++ws.fence_value);
 
@@ -129,12 +131,14 @@ HANDLE MailboxSwapChain::ConsumerAcquire() {
 }
 
 HRESULT MailboxSwapChain::Resize(int32_t width, int32_t height) {
+  std::lock_guard<std::mutex> lock(mutex_);
   // 内部 4 个槽位的句柄不再直接交给 Flutter，可以立即释放；
   // 呈现纹理的句柄仍可能被引擎最后一帧引用，保留一代再释放。
   if (present_slot_.shared_handle) {
     retired_present_ = std::move(present_slot_);
     present_slot_ = TextureSlot{};
   }
+  present_rtv_.Reset();
   ReleaseSlots();
   width_ = (width > 0) ? width : 1;
   height_ = (height > 0) ? height : 1;
@@ -185,15 +189,27 @@ HRESULT MailboxSwapChain::AllocateSlots() {
 
   // 首次拷贝之前先清成黑色：句柄一旦交给 Flutter 就会被立即采样，
   // 未初始化的显存内容会闪一帧花屏。
-  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
   if (SUCCEEDED(device_->CreateRenderTargetView(present_slot_.texture.Get(),
-                                                nullptr, &rtv))) {
-    const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    context4_->ClearRenderTargetView(rtv.Get(), black);
-    context4_->Flush();
+                                                nullptr, &present_rtv_))) {
+    ClearPresentLocked();
   }
 
   return S_OK;
+}
+
+void MailboxSwapChain::ClearPresent() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ClearPresentLocked();
+}
+
+void MailboxSwapChain::ClearPresentLocked() {
+  if (!present_rtv_ || !present_slot_.texture) {
+    return;
+  }
+  const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  context4_->ClearRenderTargetView(present_rtv_.Get(), black);
+  // 空闲时不会有其它提交，必须显式 Flush，否则清黑指令可能一直留在命令缓冲里。
+  context4_->Flush();
 }
 
 HRESULT MailboxSwapChain::CreateSharedTexture(TextureSlot& slot) {

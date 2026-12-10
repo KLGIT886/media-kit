@@ -82,6 +82,10 @@ class D3D11Renderer {
   // starts.
   HANDLE ReadHandleSnapshot() const;
 
+  // Clears the present texture to black.  Called while the player is idle so
+  // the last frame of the previous stream is not kept on screen.
+  void ClearPresent();
+
  private:
   bool CreateD3D11Device(IDXGIAdapter* flutter_adapter);
   bool CreateMailbox();

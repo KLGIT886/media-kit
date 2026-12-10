@@ -10,6 +10,7 @@
 #include "../common/video_dimensions.h"
 
 #include <algorithm>
+#include <chrono>
 
 // Limit the frame size to 1080p in software rendering.
 // This is for performance reasons & to avoid allocating too much memory.
@@ -118,10 +119,14 @@ VideoOutput::VideoOutput(int64_t handle,
     }
   });
   future.wait();
+
+  StartIdleWatcher();
 }
 
 VideoOutput::~VideoOutput() {
   destroyed_ = true;
+  // 先停看护线程，之后才能安全释放 d3d11_renderer_。
+  StopIdleWatcher();
   if (render_context_) {
     // Stop the producer before draining queued tasks that borrow this object.
     mpv_render_context_set_update_callback(render_context_, nullptr, nullptr);
@@ -167,17 +172,26 @@ void VideoOutput::Render() {
   if (texture_id_) {
     // H/W
     if (d3d11_renderer_ != nullptr) {
-      // mpv renders into the mailbox slot owned by the producer and flushes
-      // its work to the immediate context before returning.
-      mpv_d3d11_fbo fbo = {d3d11_renderer_->render_target()};
-      mpv_render_param params[]{
-          {MPV_RENDER_PARAM_D3D11_FBO, &fbo},
-          {MPV_RENDER_PARAM_INVALID, nullptr},
-      };
-      // Publish the slot only if mpv actually rendered into it.
-      if (mpv_render_context_render(render_context_, params) >= 0) {
-        mpv_render_context_report_swap(render_context_);
-        d3d11_renderer_->ProducerCommit();
+      // 没有视频参数（切台 stop 之后 / 流已结束）时 mpv 仍会把最后一帧重绘进
+      // 槽位，若照常提交就会把已清黑的呈现纹理覆盖回上一频道的画面。
+      // 另外 mpv 的 render 语义是“没有新帧就重绘上一帧”，所以必须等到
+      // update() 报出新帧才真正渲染，否则切台瞬间旧帧会再被画回来。
+      if (HasVideoParams() &&
+          (mpv_render_context_update(render_context_) &
+           MPV_RENDER_UPDATE_FRAME) != 0) {
+        // mpv renders into the mailbox slot owned by the producer and flushes
+        // its work to the immediate context before returning.
+        mpv_d3d11_fbo fbo = {d3d11_renderer_->render_target()};
+        mpv_render_param params[]{
+            {MPV_RENDER_PARAM_D3D11_FBO, &fbo},
+            {MPV_RENDER_PARAM_INVALID, nullptr},
+        };
+        // Publish the slot only if mpv actually rendered into it.
+        if (mpv_render_context_render(render_context_, params) >= 0) {
+          mpv_render_context_report_swap(render_context_);
+          d3d11_renderer_->ProducerCommit();
+          present_blanked_.store(false, std::memory_order_release);
+        }
       }
     }
     // S/W
@@ -209,6 +223,58 @@ void VideoOutput::SetTextureUpdateCallback(
     std::function<void(int64_t, int64_t, int64_t)> callback) {
   texture_update_callback_ = callback;
   texture_update_callback_(texture_id_, GetVideoWidth(), GetVideoHeight());
+}
+
+bool VideoOutput::HasVideoParams() {
+  int64_t width = 0;
+  if (mpv_get_property(handle_, "width", MPV_FORMAT_INT64, &width) < 0) {
+    // 属性不可用（无视频链）等同于“没有视频”。
+    return false;
+  }
+  return width > 0;
+}
+
+void VideoOutput::StartIdleWatcher() {
+  if (idle_watcher_thread_.joinable()) {
+    return;
+  }
+  idle_watcher_stop_.store(false, std::memory_order_release);
+  idle_watcher_thread_ = std::thread(&VideoOutput::IdleWatcherLoop, this);
+}
+
+void VideoOutput::StopIdleWatcher() {
+  idle_watcher_stop_.store(true, std::memory_order_release);
+  if (idle_watcher_thread_.joinable()) {
+    idle_watcher_thread_.join();
+  }
+}
+
+void VideoOutput::IdleWatcherLoop() {
+  // 连续多少个 tick 没有视频参数才清黑：防止播放中一帧的重配抖动被误判成切台。
+  int blank_ticks = 0;
+  while (!idle_watcher_stop_.load(std::memory_order_acquire)) {
+    // 80ms 粒度：切台窗口有 0.5~1.2s，两拍（~160ms）内就能清黑；不逐帧回调，
+    // 避免与渲染线程争抢方法通道。
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    if (idle_watcher_stop_.load(std::memory_order_acquire)) {
+      break;
+    }
+    if (d3d11_renderer_ == nullptr) {
+      continue;
+    }
+    if (HasVideoParams()) {
+      blank_ticks = 0;
+      present_blanked_.store(false, std::memory_order_release);
+      continue;
+    }
+    if (++blank_ticks < 2) {
+      continue;
+    }
+    // 仅在“进入无视频状态”的边沿清一次黑；播放中由 Render() 负责复位该标记。
+    if (!present_blanked_.exchange(true, std::memory_order_acq_rel)) {
+      d3d11_renderer_->ClearPresent();
+    }
+  }
 }
 
 void VideoOutput::SetSize(std::optional<int64_t> width,
