@@ -304,16 +304,23 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
         std::make_unique<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
             kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle, [&](auto, auto) {
               std::lock_guard<std::mutex> lock(textures_mutex_);
-              if (texture_id_) {
-                auto* desc = textures_.at(texture_id_).get();
-                // ConsumerAcquire() is lock-free.  texture_id_ != 0 implies
-                // d3d11_renderer_ is valid: UnregisterTexture guarantees that
-                // Flutter stops invoking this callback before the destructor
-                // resets d3d11_renderer_.
-                desc->handle = d3d11_renderer_->ConsumerAcquire();
-                return desc;
+              if (!texture_id_) {
+                return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
               }
-              return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
+              // 用 find 而不是 at：RegisterTexture 与 emplace 之间存在极短窗口，
+              // 引擎此时可能已经回调过来；at() 抛出的 std::out_of_range 会穿透
+              // C 回调导致进程终止。返回 nullptr 让引擎这一帧跳过绘制即可。
+              auto it = textures_.find(texture_id_);
+              if (it == textures_.end()) {
+                return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
+              }
+              auto* desc = it->second.get();
+              // ConsumerAcquire() is lock-free.  texture_id_ != 0 implies
+              // d3d11_renderer_ is valid: UnregisterTexture guarantees that
+              // Flutter stops invoking this callback before the destructor
+              // resets d3d11_renderer_.
+              desc->handle = d3d11_renderer_->ConsumerAcquire();
+              return desc;
             }));
     // Register new texture.
     const int64_t new_texture_id =
@@ -347,11 +354,14 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
     auto texture_variant = std::make_unique<flutter::TextureVariant>(
         flutter::PixelBufferTexture([&](auto, auto) {
           std::lock_guard<std::mutex> lock(textures_mutex_);
-          if (texture_id_) {
-            return pixel_buffer_textures_.at(texture_id_).get();
-          } else {
+          if (!texture_id_) {
             return (FlutterDesktopPixelBuffer*)nullptr;
           }
+          auto it = pixel_buffer_textures_.find(texture_id_);
+          if (it == pixel_buffer_textures_.end()) {
+            return (FlutterDesktopPixelBuffer*)nullptr;
+          }
+          return it->second.get();
         }));
     // Register new texture.
     const int64_t new_texture_id =
