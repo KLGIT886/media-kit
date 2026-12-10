@@ -242,6 +242,10 @@ void VideoOutput::SetSize(std::optional<int64_t> width,
     } else {
       height_ = std::nullopt;
     }
+    // 立即按新尺寸重建纹理，而不是等下一帧解码时由 CheckAndResize 触发：
+    // 起播阶段还没有任何帧，纹理重建会被推迟到首帧到达的同一时刻，表现为
+    // 首帧闪一下再重绘。这里提前重建，等首帧到达时尺寸已匹配、不再重建。
+    CheckAndResize();
   });
 }
 
