@@ -172,13 +172,23 @@ void VideoOutput::Render() {
   if (texture_id_) {
     // H/W
     if (d3d11_renderer_ != nullptr) {
-      // 没有视频参数（切台 stop 之后 / 流已结束）时 mpv 仍会把最后一帧重绘进
-      // 槽位，若照常提交就会把已清黑的呈现纹理覆盖回上一频道的画面。
-      // 另外 mpv 的 render 语义是“没有新帧就重绘上一帧”，所以必须等到
-      // update() 报出新帧才真正渲染，否则切台瞬间旧帧会再被画回来。
-      if (HasVideoParams() &&
-          (mpv_render_context_update(render_context_) &
-           MPV_RENDER_UPDATE_FRAME) != 0) {
+      // 先问 mpv 这一帧是什么性质：
+      //  - 没有帧：直接返回，避免 render() 的「没有新帧就重绘上一帧」把切台
+      //    stop 后的旧画面重绘回槽位。
+      //  - 重绘帧（redraw）：渲染但不发布给 Flutter。重绘的永远是「上一帧」
+      //    （切台 stop 后、暂停时的 OSD 更新），发布它只会让呈现纹理退回旧画面。
+      //  - 正常新帧：渲染并提交。
+      // 这样既不会卡住 mpv 的 flip_page（曾因此每次起播多等 200ms 超时），
+      // 也不会把旧频道的最后一帧重新交给 Flutter。
+      mpv_render_frame_info frame_info = {};
+      mpv_render_param info_param = {MPV_RENDER_PARAM_NEXT_FRAME_INFO,
+                                     &frame_info};
+      const bool info_ok =
+          mpv_render_context_get_info(render_context_, info_param) >= 0;
+      // 查询失败时保守地按「有新帧、非重绘」处理，保持原有行为。
+      const uint64_t flags =
+          info_ok ? frame_info.flags : MPV_RENDER_FRAME_INFO_PRESENT;
+      if ((flags & MPV_RENDER_FRAME_INFO_PRESENT) != 0) {
         // mpv renders into the mailbox slot owned by the producer and flushes
         // its work to the immediate context before returning.
         mpv_d3d11_fbo fbo = {d3d11_renderer_->render_target()};
@@ -186,11 +196,11 @@ void VideoOutput::Render() {
             {MPV_RENDER_PARAM_D3D11_FBO, &fbo},
             {MPV_RENDER_PARAM_INVALID, nullptr},
         };
-        // Publish the slot only if mpv actually rendered into it.
         if (mpv_render_context_render(render_context_, params) >= 0) {
           mpv_render_context_report_swap(render_context_);
-          d3d11_renderer_->ProducerCommit();
-          present_blanked_.store(false, std::memory_order_release);
+          if ((flags & MPV_RENDER_FRAME_INFO_REDRAW) == 0) {
+            d3d11_renderer_->ProducerCommit();
+          }
         }
       }
     }

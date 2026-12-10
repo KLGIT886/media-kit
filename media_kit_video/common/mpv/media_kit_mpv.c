@@ -37,7 +37,7 @@ typedef struct {
     int (*render_context_create)(mpv_render_context **, mpv_handle *, mpv_render_param *);
     void (*render_context_free)(mpv_render_context *);
     int (*render_context_render)(mpv_render_context *, mpv_render_param *);
-    uint64_t (*render_context_update)(mpv_render_context *);
+    int (*render_context_get_info)(mpv_render_context *, mpv_render_param);
     void (*render_context_report_swap)(mpv_render_context *);
     void (*render_context_set_update_callback)(mpv_render_context *, mpv_render_update_fn, void *);
 } mpv_api;
@@ -69,7 +69,7 @@ int media_kit_mpv_initialize(const char *path) {
     LOAD(render_context_create);
     LOAD(render_context_free);
     LOAD(render_context_render);
-    LOAD(render_context_update);
+    LOAD(render_context_get_info);
     LOAD(render_context_report_swap);
     LOAD(render_context_set_update_callback);
 #undef LOAD
@@ -86,6 +86,6 @@ int media_kit_mpv_set_option_string(mpv_handle *h, const char *n, const char *v)
 int media_kit_mpv_render_context_create(mpv_render_context **c, mpv_handle *h, mpv_render_param *p) { return api.render_context_create(c, h, p); }
 void media_kit_mpv_render_context_free(mpv_render_context *c) { api.render_context_free(c); }
 int media_kit_mpv_render_context_render(mpv_render_context *c, mpv_render_param *p) { return api.render_context_render(c, p); }
-uint64_t media_kit_mpv_render_context_update(mpv_render_context *c) { return api.render_context_update(c); }
+int media_kit_mpv_render_context_get_info(mpv_render_context *c, mpv_render_param p) { return api.render_context_get_info(c, p); }
 void media_kit_mpv_render_context_report_swap(mpv_render_context *c) { api.render_context_report_swap(c); }
 void media_kit_mpv_render_context_set_update_callback(mpv_render_context *c, mpv_render_update_fn f, void *d) { api.render_context_set_update_callback(c, f, d); }

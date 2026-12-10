@@ -16,7 +16,7 @@ int media_kit_mpv_set_option_string(mpv_handle *handle, const char *name, const 
 int media_kit_mpv_render_context_create(mpv_render_context **context, mpv_handle *handle, mpv_render_param *params);
 void media_kit_mpv_render_context_free(mpv_render_context *context);
 int media_kit_mpv_render_context_render(mpv_render_context *context, mpv_render_param *params);
-uint64_t media_kit_mpv_render_context_update(mpv_render_context *context);
+int media_kit_mpv_render_context_get_info(mpv_render_context *context, mpv_render_param param);
 void media_kit_mpv_render_context_report_swap(mpv_render_context *context);
 void media_kit_mpv_render_context_set_update_callback(mpv_render_context *context, mpv_render_update_fn callback, void *data);
 #ifdef __cplusplus
@@ -31,7 +31,7 @@ void media_kit_mpv_render_context_set_update_callback(mpv_render_context *contex
 #define mpv_render_context_create media_kit_mpv_render_context_create
 #define mpv_render_context_free media_kit_mpv_render_context_free
 #define mpv_render_context_render media_kit_mpv_render_context_render
-#define mpv_render_context_update media_kit_mpv_render_context_update
+#define mpv_render_context_get_info media_kit_mpv_render_context_get_info
 #define mpv_render_context_report_swap media_kit_mpv_render_context_report_swap
 #define mpv_render_context_set_update_callback media_kit_mpv_render_context_set_update_callback
 #endif
