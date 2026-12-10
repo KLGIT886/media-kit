@@ -31,11 +31,11 @@
 // mpv_d3d11_fbo::tex and mpv submits its GPU work into it.  The plugin then
 // calls ProducerCommit(), which (a) signals a fence on the submitted work,
 // (b) non-blockingly checks the *previous* frame's fence and, if already
-// GPU-complete, promotes it to latest_completed_slot_, and (c) atomically
-// publishes write_slot_ as the new pending frame.  Flutter's
-// GpuSurfaceTexture callback calls ConsumerAcquire() — a single acquire
-// load of latest_completed_slot_ — to receive the DXGI shared HANDLE of
-// the newest confirmed frame, with no copy, no flush, and no OS lock.
+// GPU-complete, promotes it and copies it into the fixed present texture, and
+// (c) atomically publishes write_slot_ as the new pending frame.  Flutter's
+// GpuSurfaceTexture callback calls ConsumerAcquire(), which returns the constant
+// HANDLE of that present texture, so the engine keeps a single EGL shared
+// surface for the whole lifetime of a given size.
 class D3D11Renderer {
  public:
   int32_t width() const { return width_; }
@@ -67,18 +67,19 @@ class D3D11Renderer {
 
   // Called from the producer thread (mpv thread pool) after
   // mpv_render_context_render returns.  Signals the frame fence, then
-  // non-blockingly attempts to promote the previous pending frame to
-  // latest_completed_slot_, and finally publishes the new pending frame.
+  // non-blockingly attempts to promote the previous pending frame (copying it
+  // into the fixed present texture), and finally publishes the new pending
+  // frame.
   void ProducerCommit();
 
   // Called from the consumer thread (Flutter GpuSurfaceTexture callback).
-  // Returns the DXGI shared HANDLE of the most recent fence-confirmed frame
-  // via a single atomic load — no fence poll, no flush, no stall.
+  // Returns the DXGI shared HANDLE of the fixed present texture — no fence
+  // poll, no flush, no stall.
   HANDLE ConsumerAcquire();
 
-  // Returns the DXGI shared HANDLE for the current read slot without
-  // advancing mailbox state.  Used once during texture registration before
-  // the consumer thread starts.
+  // Returns the present texture's DXGI shared HANDLE without advancing mailbox
+  // state.  Used once during texture registration before the consumer thread
+  // starts.
   HANDLE ReadHandleSnapshot() const;
 
  private:

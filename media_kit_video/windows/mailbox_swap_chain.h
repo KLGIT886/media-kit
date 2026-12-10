@@ -37,6 +37,12 @@
 //   has_pending=1: write_slot_(private) | free | pending | completed  = 4 slots
 //   has_pending=0: write_slot_(private) | free | extra_free | completed = 4 slots
 //
+// A fifth, fixed "present" texture has no fence and never rotates:
+// ProducerCommit copies every newly completed slot into it, and that constant
+// HANDLE is the only one ever handed to Flutter.  The engine's D3D external
+// texture only rebuilds its EGL shared surface when the HANDLE changes, so a
+// rotating HANDLE costs one rebuild per frame and can fail to bind outright.
+//
 // Initial value 57u = 0b0_11_10_01:
 //   has_pending=0, extra_free=3, completed=2, free=1, write_slot_=0 (private)
 class MailboxSwapChain final {
@@ -59,27 +65,24 @@ class MailboxSwapChain final {
   // Called from the producer thread after mpv_render_context_render returns.
   // In addition to publishing write_slot_ as the new pending frame, it
   // non-blockingly polls the *previous* pending frame's fence and, if the GPU
-  // has already completed it, promotes it to completed and updates
-  // latest_completed_slot_ (release store).  This is the sole site that
-  // advances latest_completed_slot_; ConsumerAcquire never touches the fence.
+  // has already completed it, promotes it to completed and copies it into the
+  // fixed present texture.  ConsumerAcquire never touches the fence.
   void ProducerCommit();
 
   // Called from the consumer thread (Flutter GpuSurfaceTexture callback).
-  // Returns the DXGI shared HANDLE of the most recent fence-confirmed frame.
-  // Implementation is a single acquire load of latest_completed_slot_ —
-  // no CAS, no fence poll, no flush, no stall, no KeyedMutex.
+  // Returns the DXGI shared HANDLE of the fixed *present* texture.  The handle
+  // is constant for the whole lifetime of a given size: ProducerCommit copies
+  // each fence-confirmed slot into it, so Flutter's engine creates its EGL
+  // shared surface exactly once instead of once per frame.
   HANDLE ConsumerAcquire();
 
   // Recreates all texture slots at the new dimensions.
   // Must only be called from the producer thread with no active consumer.
   HRESULT Resize(int32_t width, int32_t height);
 
-  // Returns the latest GPU-confirmed HANDLE without advancing mailbox state.
+  // Returns the present HANDLE without advancing mailbox state.
   // Safe to call before the consumer thread starts.
-  HANDLE ReadHandleSnapshot() const {
-    return slots_[latest_completed_slot_.load(std::memory_order_acquire)]
-        .shared_handle;
-  }
+  HANDLE ReadHandleSnapshot() const { return present_slot_.shared_handle; }
 
   int32_t width() const { return width_; }
   int32_t height() const { return height_; }
@@ -90,15 +93,19 @@ class MailboxSwapChain final {
   MailboxSwapChain(const MailboxSwapChain&) = delete;
   MailboxSwapChain& operator=(const MailboxSwapChain&) = delete;
 
-  HRESULT AllocateSlots();
-  void ReleaseSlots();
-
   struct TextureSlot {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
     HANDLE shared_handle = nullptr;
     Microsoft::WRL::ComPtr<ID3D11Fence> fence;
     uint64_t fence_value = 0;
   };
+
+  HRESULT AllocateSlots();
+  void ReleaseSlots();
+  // Creates one BGRA8 D3D11_RESOURCE_MISC_SHARED texture and caches its handle.
+  HRESULT CreateSharedTexture(TextureSlot& slot);
+  // Copies a fence-confirmed slot into the fixed present texture.
+  void CopyToPresent(int slot);
 
   ID3D11Device* device_ = nullptr;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4_;
@@ -108,16 +115,17 @@ class MailboxSwapChain final {
 
   TextureSlot slots_[4];
 
+  // Fixed texture handed to Flutter.  Its shared HANDLE never changes while
+  // the size is unchanged, so the engine keeps a single EGL shared surface.
+  TextureSlot present_slot_;
+
+  // Previous present texture, kept alive across Resize() because Flutter may
+  // still reference its HANDLE for the last rendered frame.
+  TextureSlot retired_present_;
+
   // Lock-free mailbox state — see bit-field comment at top of class.
   // Initial value 57u = 0b0_11_10_01.
   std::atomic<uint32_t> mailbox_state_{57u};
-
-  // Cache of the most recently fence-confirmed completed slot.
-  // ConsumerAcquire reads this directly (one atomic load, no CAS, no fence
-  // poll).  Updated by ProducerCommit after a successful non-blocking
-  // pending→completed promotion.  Initialised to 2, which matches the
-  // 'completed' field in mailbox_state_'s initial value 57u.
-  std::atomic<int> latest_completed_slot_{2};
 
   int write_slot_ = 0;  // producer-private
 };

@@ -57,15 +57,12 @@ void MailboxSwapChain::ProducerCommit() {
   // command buffer to the GPU, so GetCompletedValue() is far more likely to
   // have advanced than it would be inside ConsumerAcquire (which can be
   // called microseconds after the Signal).  The check is non-blocking: if
-  // the fence isn't done yet, we simply leave latest_completed_slot_ as-is
-  // and try again next frame.
+  // the fence isn't done yet, we simply try again next frame.
   //
   // On success we do a combined promotion CAS on mailbox_state_:
   //   (has_pending=1, pending=P, completed=C, free=F)
   //   → (has_pending=0, extra=C, completed=P, free=F)
-  // then store latest_completed_slot_ = P with release ordering so that
-  // ConsumerAcquire's acquire load cannot observe P before mailbox_state_
-  // reflects P in the 'completed' role (i.e., protected from the producer).
+  // and copy P into the fixed present texture handed to Flutter.
   {
     uint32_t snap = mailbox_state_.load(std::memory_order_acquire);
     if (snap & (1u << 6)) {  // has_pending
@@ -82,12 +79,18 @@ void MailboxSwapChain::ProducerCommit() {
                 snap, snap_desired,
                 std::memory_order_acq_rel,
                 std::memory_order_relaxed)) {
-          latest_completed_slot_.store(pend, std::memory_order_release);
+          // 把刚被提升为 completed 的槽位拷进固定呈现纹理。
+          // 4 个槽位仍然负责防撕裂与 fence 同步，但交给 Flutter 的句柄恒定：
+          // 引擎 external_texture_d3d 只在句柄变化时才重建 EGL 共享面，
+          // 句柄轮转会带来每帧一次的重建开销，且任一时刻拿到失效/尺寸不符的
+          // 句柄就会打印 "Binding D3D surface failed."。
+          // 拷贝与 mpv 的渲染共用同一个 immediate context，顺序天然有保证。
+          CopyToPresent(pend);
         }
         // CAS failure means no concurrent writer exists (ProducerCommit is
         // called from a single producer thread); the only way it can fail is
         // if mailbox_state_ was already has_pending=0, which means nothing
-        // to promote.  Either way, leave latest_completed_slot_ untouched.
+        // to promote.
       }
     }
   }
@@ -120,20 +123,22 @@ void MailboxSwapChain::ProducerCommit() {
 }
 
 HANDLE MailboxSwapChain::ConsumerAcquire() {
-  // Always return the most recently fence-confirmed frame.
-  // Advancement is handled exclusively by ProducerCommit (called one full
-  // render-cycle after each Signal, where fence completion is far more
-  // likely).
-  return slots_[latest_completed_slot_.load(std::memory_order_acquire)]
-      .shared_handle;
+  // 始终返回固定呈现纹理的句柄：句柄恒定，Flutter 引擎只需建一次 EGL 共享面。
+  // 内容由 ProducerCommit 每帧从最新完成的槽位 CopyResource 过来。
+  return present_slot_.shared_handle;
 }
 
 HRESULT MailboxSwapChain::Resize(int32_t width, int32_t height) {
+  // 内部 4 个槽位的句柄不再直接交给 Flutter，可以立即释放；
+  // 呈现纹理的句柄仍可能被引擎最后一帧引用，保留一代再释放。
+  if (present_slot_.shared_handle) {
+    retired_present_ = std::move(present_slot_);
+    present_slot_ = TextureSlot{};
+  }
   ReleaseSlots();
   width_ = (width > 0) ? width : 1;
   height_ = (height > 0) ? height : 1;
   mailbox_state_.store(57u, std::memory_order_relaxed);
-  latest_completed_slot_.store(2, std::memory_order_relaxed);
   write_slot_ = 0;
   return AllocateSlots();
 }
@@ -150,42 +155,11 @@ HRESULT MailboxSwapChain::AllocateSlots() {
     }
   }
 
-  D3D11_TEXTURE2D_DESC desc = {};
-  desc.Width = static_cast<UINT>(width_);
-  desc.Height = static_cast<UINT>(height_);
-  desc.MipLevels = 1;
-  desc.ArraySize = 1;
-  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-  desc.SampleDesc.Count = 1;
-  desc.SampleDesc.Quality = 0;
-  desc.Usage = D3D11_USAGE_DEFAULT;
-  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-  desc.CPUAccessFlags = 0;
-  desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-
   for (int i = 0; i < 4; ++i) {
-    HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &slots_[i].texture);
+    HRESULT hr = CreateSharedTexture(slots_[i]);
     if (FAILED(hr)) {
-      std::cout << "media_kit: MailboxSwapChain: CreateTexture2D slot " << i
-                << " failed (hr=0x" << std::hex << hr << std::dec << ")"
-                << std::endl;
-      return hr;
-    }
-
-    Microsoft::WRL::ComPtr<IDXGIResource> resource;
-    hr = slots_[i].texture.As(&resource);
-    if (FAILED(hr)) {
-      std::cout << "media_kit: MailboxSwapChain: As<IDXGIResource> slot " << i
-                << " failed (hr=0x" << std::hex << hr << std::dec << ")"
-                << std::endl;
-      return hr;
-    }
-
-    hr = resource->GetSharedHandle(&slots_[i].shared_handle);
-    if (FAILED(hr)) {
-      std::cout << "media_kit: MailboxSwapChain: GetSharedHandle slot " << i
-                << " failed (hr=0x" << std::hex << hr << std::dec << ")"
-                << std::endl;
+      std::cout << "media_kit: MailboxSwapChain: slot " << i
+                << " allocation failed" << std::endl;
       return hr;
     }
 
@@ -201,7 +175,72 @@ HRESULT MailboxSwapChain::AllocateSlots() {
     slots_[i].fence_value = 0;
   }
 
+  // 固定呈现纹理：只交给 Flutter，不参与 mailbox 轮转，也不需要 fence。
+  const HRESULT hr = CreateSharedTexture(present_slot_);
+  if (FAILED(hr)) {
+    std::cout << "media_kit: MailboxSwapChain: present texture allocation failed"
+              << std::endl;
+    return hr;
+  }
+
+  // 首次拷贝之前先清成黑色：句柄一旦交给 Flutter 就会被立即采样，
+  // 未初始化的显存内容会闪一帧花屏。
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+  if (SUCCEEDED(device_->CreateRenderTargetView(present_slot_.texture.Get(),
+                                                nullptr, &rtv))) {
+    const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    context4_->ClearRenderTargetView(rtv.Get(), black);
+    context4_->Flush();
+  }
+
   return S_OK;
+}
+
+HRESULT MailboxSwapChain::CreateSharedTexture(TextureSlot& slot) {
+  D3D11_TEXTURE2D_DESC desc = {};
+  desc.Width = static_cast<UINT>(width_);
+  desc.Height = static_cast<UINT>(height_);
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.SampleDesc.Quality = 0;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  desc.CPUAccessFlags = 0;
+  desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+  HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &slot.texture);
+  if (FAILED(hr)) {
+    std::cout << "media_kit: MailboxSwapChain: CreateTexture2D failed (hr=0x"
+              << std::hex << hr << std::dec << ")" << std::endl;
+    return hr;
+  }
+
+  Microsoft::WRL::ComPtr<IDXGIResource> resource;
+  hr = slot.texture.As(&resource);
+  if (FAILED(hr)) {
+    std::cout << "media_kit: MailboxSwapChain: As<IDXGIResource> failed (hr=0x"
+              << std::hex << hr << std::dec << ")" << std::endl;
+    return hr;
+  }
+
+  hr = resource->GetSharedHandle(&slot.shared_handle);
+  if (FAILED(hr)) {
+    std::cout << "media_kit: MailboxSwapChain: GetSharedHandle failed (hr=0x"
+              << std::hex << hr << std::dec << ")" << std::endl;
+    return hr;
+  }
+
+  return S_OK;
+}
+
+void MailboxSwapChain::CopyToPresent(int slot) {
+  if (!present_slot_.texture) return;
+  if (slot < 0 || slot >= 4) return;
+  if (!slots_[slot].texture) return;
+  context4_->CopyResource(present_slot_.texture.Get(),
+                          slots_[slot].texture.Get());
 }
 
 void MailboxSwapChain::ReleaseSlots() {
