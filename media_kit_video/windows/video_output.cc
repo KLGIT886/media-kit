@@ -338,10 +338,18 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
         registrar_->texture_registrar()->RegisterTexture(texture_variant.get());
     std::cout << "media_kit: VideoOutput: Create Texture: " << texture_id_
               << std::endl;
-    std::lock_guard<std::mutex> lock(textures_mutex_);
-    textures_.emplace(std::make_pair(texture_id_, std::move(texture)));
-    texture_variants_.emplace(
-        std::make_pair(texture_id_, std::move(texture_variant)));
+    {
+      std::lock_guard<std::mutex> lock(textures_mutex_);
+      textures_.emplace(std::make_pair(texture_id_, std::move(texture)));
+      texture_variants_.emplace(
+          std::make_pair(texture_id_, std::move(texture_variant)));
+    }
+    // 先把当前帧渲染进新纹理，再通知 Flutter 换纹理。
+    // 否则新纹理是空的，要等下一个解码帧才有画面（25fps 约 40ms），
+    // 全屏/窗口切换、setSize 改变纹理尺寸时会黑闪一下。
+    // 注意不能持 textures_mutex_ 调用 Render()：MarkTextureFrameAvailable
+    // 可能同步回调上面的 GpuSurfaceTexture 取纹理，那里会再次申请同一把锁。
+    Render();
     // Notify public texture update callback.
     texture_update_callback_(texture_id_, required_width, required_height);
   }
@@ -367,11 +375,15 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
         registrar_->texture_registrar()->RegisterTexture(texture_variant.get());
     std::cout << "media_kit: VideoOutput: Create Texture: " << texture_id_
               << std::endl;
-    std::lock_guard<std::mutex> lock(textures_mutex_);
-    pixel_buffer_textures_.emplace(
-        std::make_pair(texture_id_, std::move(pixel_buffer_texture)));
-    texture_variants_.emplace(
-        std::make_pair(texture_id_, std::move(texture_variant)));
+    {
+      std::lock_guard<std::mutex> lock(textures_mutex_);
+      pixel_buffer_textures_.emplace(
+          std::make_pair(texture_id_, std::move(pixel_buffer_texture)));
+      texture_variants_.emplace(
+          std::make_pair(texture_id_, std::move(texture_variant)));
+    }
+    // 与 H/W 路径同理：先渲染再通知，避免尺寸变化期间出现空纹理（黑闪）。
+    Render();
     // Notify public texture update callback.
     texture_update_callback_(texture_id_, required_width, required_height);
   }
